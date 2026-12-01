@@ -3,7 +3,7 @@ name: 매수매도 신호 성과 평가
 on:
   schedule:
     # 평일 18:10 KST = UTC 09:10 (월~금) — 장후 시간외 종료 후 1회
-    - cron: '10 9 * * 1-5'
+    - cron: '10 7 * * 1-5'
   workflow_dispatch:  # 수동 실행 버튼
 
 jobs:

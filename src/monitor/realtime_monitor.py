@@ -409,6 +409,40 @@ class RealtimeMonitor:
         return bullets
 
     # ── 슬랙 메시지 포맷 ─────────────────────────────────────────
+    # 2026-12-01 사용자 요청("슬랙으로 가는 걸 최대한 요약, 결과만 딱")으로 전면 축약.
+    # 이전에는 종목 1건당 30줄·1,000자 이상(VKOSPI·선물·해외지수·PER/PBR·인기검색·호가잔량·
+    # 기술지표 전체·매매이유 5줄·분봉 모멘텀·종합의견·추천액션·구분선·시각)을 보냈고, 시장
+    # 레짐(VKOSPI/선물/S&P500)은 알림마다 똑같이 반복됐음. 지금은 3줄:
+    #   ① 신호·종목(코드·시장)·현재가·등락률·점수·시각(+시간외/공시/수급미집계 배지)
+    #   ② 액션 — 매수가·수량·목표가·손절가·예상등락률 (관심=보류 사유, 매도=기준가)
+    #   ③ 근거 — _build_reason_bullets 상위 3개
+    # 여기서 화면에서 뺀 값(VKOSPI·선물·해외지수·PER/PBR·공매도·체결강도·호가비율·분봉 등락률·
+    # 종합의견·기술/수급 점수)은 전부 그대로 Supabase stock_signal_log에 저장되므로(_mark_alerted)
+    # 논문 분석용 데이터는 손실이 없다. 시장 레짐은 스캔당 1회인 스캔 요약 헤더에서만 보여준다.
+    REASON_MAX_BULLETS = 3   # 근거 줄에 넣을 불릿 수
+    REASON_MAX_CHARS = 200   # 근거 줄 최대 길이 (Slack 한 줄이 너무 길어지지 않도록)
+
+    @staticmethod
+    def _short_reason(text: str, limit: int = 60) -> str:
+        """한 줄짜리 사유 문자열을 limit자로 자름 (관심 신호의 미충족 사유 등)."""
+        text = (text or "").strip()
+        if len(text) <= limit:
+            return text
+        return text[: limit - 1].rstrip() + "…"
+
+    def _reason_summary(
+        self,
+        signal: TradeSignal,
+        investor_current: dict,
+        investor_history: dict,
+    ) -> str:
+        """매매 이유 불릿을 한 줄로 압축 — 상위 N개를 ' · '로 연결, 없으면 signal.reason."""
+        bullets = self._build_reason_bullets(signal, investor_current, investor_history)
+        picked = " · ".join(b for b in bullets[: self.REASON_MAX_BULLETS] if b)
+        if not picked:
+            picked = self._short_reason(signal.reason, 90)
+        return self._short_reason(picked, self.REASON_MAX_CHARS)
+
     def _format_slack_message(
         self,
         signal: TradeSignal,
@@ -422,243 +456,57 @@ class RealtimeMonitor:
         execution_strength: Optional[float] = None,
         search_rank_info: Optional[dict] = None,
     ) -> str:
+        """종목 알림 1건 = 3줄 (위 주석 참고). opinion_data/order_book/execution_strength/
+        search_rank_info는 더 이상 메시지에 쓰지 않지만 호출부·시그니처 호환을 위해 유지하고,
+        값 자체는 _mark_alerted를 통해 DB에 기록된다."""
         emoji = SIGNAL_EMOJI[signal.signal_type]
-        ind   = signal.indicators
-        inv_h = investor_history
+        now_str = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%H:%M")
 
-        now_str = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M KST")
-
-        # ── 헤더 ──
         change_pct = current_info.get("change_pct", 0)
         change_sign = "+" if change_pct >= 0 else ""
-        ah_badge = "  ⏰ _시간외_" if is_after_hours else ""
         market_name = current_info.get("market_name", "")
-        market_tag = f" · {market_name}" if market_name else ""
-        # 당일 공시 배지 (2026-08-28 추가) — DART_API_KEY 없거나 조회 실패 시 self._disclosures가
-        # 항상 빈 dict이라 자연스럽게 표시 안 됨. 호재/악재 분류(2026-09-01 추가, 검증 안 된
-        # 키워드 휴리스틱, dart_api._classify_sentiment 참고)가 있으면 괄호로 병기
+        market_tag = f"·{market_name}" if market_name else ""
+
+        tags = []
+        if is_after_hours:
+            tags.append("⏰시간외")
         disclosure_info = self._disclosures.get(signal.ticker)
         if disclosure_info:
-            disclosure_tag = f" · 📋공시({disclosure_info['sentiment']})"
-        else:
-            disclosure_tag = ""
-        header = (
-            f"{emoji} *[{signal.signal_type.value}]  {signal.name} ({signal.ticker}{market_tag}{disclosure_tag})*{ah_badge}\n"
-            f"현재가: *{signal.current_price:,}원*  (전일比 {change_sign}{change_pct:.2f}%)"
-            f"  |  신호점수: *{signal.score:+.3f}*"
-        )
-        if self._vkospi:
-            vk = self._vkospi
-            header += f"\n{vkospi_regime_emoji(vk['value'])} VKOSPI {vk['value']:.1f} ({vk['change_pct']:+.1f}%, {vkospi_regime_label(vk['value'])})"
-        if self._futures:
-            fut = self._futures
-            basis_label = "콘탱고" if fut["basis"] >= 0 else "백워데이션"
-            header += (
-                f"\n📐 코스피200 선물({fut['contract']}) {fut['price']:.2f} ({fut['change_pct']:+.1f}%)"
-                f" 베이시스 {fut['basis']:+.2f}({basis_label})"
-            )
-        # 해외 지수·환율 (2026-08-28 추가) — 간밤 미국장 동조화 여부 참고용, 아직 점수 미반영
-        gm = self._global_market or {}
-        sp500, usdkrw = gm.get("sp500"), gm.get("usdkrw")
-        if sp500 or usdkrw:
-            parts = []
-            if sp500:
-                parts.append(f"S&P500 {sp500['change_pct']:+.1f}%")
-            if usdkrw:
-                parts.append(f"USD/KRW {usdkrw['change_pct']:+.1f}%")
-            header += f"\n🌐 {' · '.join(parts)} (전일 마감 기준)"
-        # PER/PBR (2026-09-11 추가) — 기술적 지표·수급과 다른 축(밸류에이션)의 정보성 참고자료,
-        # 아직 신호 점수엔 미반영. 값 없음(적자 등으로 PER 산출 불가)이면 그 항목만 생략
-        per, pbr = current_info.get("per"), current_info.get("pbr")
-        if per or pbr:
-            val_parts = []
-            if per:
-                val_parts.append(f"PER {per:.1f}배")
-            if pbr:
-                val_parts.append(f"PBR {pbr:.1f}배")
-            header += f"\n💰 {' · '.join(val_parts)}"
-
-        # 네이버금융 인기검색종목 순위 (2026-09-19 추가) — 아직 신호 점수엔 미반영, 정보성 표시만
-        if search_rank_info:
-            header += f"\n🔥 네이버금융 인기검색 {search_rank_info['rank']}위"
-
-        # ── 거래량 ──
-        vol        = current_info.get("volume", 0)
-        vol_ratio  = ind.get("volume_ratio", 1.0)
-        vol_flag   = "🔥" if vol_ratio >= 2.0 else ("⬆️" if vol_ratio >= 1.3 else "")
-        vol_label  = f"{vol:,}주" if vol > 0 else "장전 — 미집계"
-        vol_block  = (
-            f"📊 *거래량*\n"
-            f"현재: {vol_label}  |  평균 대비: *{vol_ratio:.1f}배*  {vol_flag}"
-        )
-
-        # ── 실시간 호가 잔량 / 체결강도 (2026-09-11 추가) ── 투자자 수급(EOD 집계, 아래 참고)과
-        # 달리 그 순간의 실시간 매수·매도 압력 — 아직 신호 점수엔 미반영, 정보성 표시 + DB 기록만
-        order_book_lines = []
-        if order_book and order_book.get("total_ask_qty", 0) > 0:
-            ratio = order_book.get("bid_ask_ratio")
-            ratio_str = f"{ratio:.2f}" if ratio is not None else "N/A"
-            order_book_lines.append(
-                f"매수잔량 {order_book['total_bid_qty']:,}주  |  매도잔량 {order_book['total_ask_qty']:,}주"
-                f"  |  매수/매도 비율: *{ratio_str}*"
-            )
-        if execution_strength is not None:
-            strength_label = "매수우위" if execution_strength > 100 else ("매도우위" if execution_strength < 100 else "균형")
-            order_book_lines.append(f"체결강도 *{execution_strength:.1f}* (100 기준 {strength_label})")
-        order_book_block = ("🧾 *실시간 호가·체결*\n" + "\n".join(order_book_lines)) if order_book_lines else ""
-
-        # ── 투자자 동향 ──
-        fgn  = investor_current.get("foreign", 0)
-        inst = investor_current.get("institution", 0)
-        prog = investor_current.get("program", 0)
-        ind_  = investor_current.get("individual", 0)
-
-        def fmt_inv(label: str, val: int) -> str:
-            sign = "+" if val > 0 else ""
-            return f"{label}: *{sign}{val:,}주* {INVESTOR_ARROW(val)}"
-
-        trend_str = ""
-        if inv_h:
-            parts = []
-            fstreak = inv_h.get("foreign_streak", 0)
-            istreak = inv_h.get("institution_streak", 0)
-            if fstreak > 0:
-                parts.append(f"외국인 {fstreak}일 연속 순매수")
-            elif fstreak < 0:
-                parts.append(f"외국인 {abs(fstreak)}일 연속 순매도")
-            if istreak > 0:
-                parts.append(f"기관 {istreak}일 연속 순매수")
-            elif istreak < 0:
-                parts.append(f"기관 {abs(istreak)}일 연속 순매도")
-            if parts:
-                trend_str = "추세: " + " / ".join(parts)
-
-        investor_block = (
-            f"👥 *투자자 동향*\n"
-            f"{fmt_inv('외국인', fgn)}   {fmt_inv('기관', inst)}\n"
-            f"{fmt_inv('프로그램*', prog)}   {fmt_inv('개인', ind_)}"
-        )
+            tags.append(f"📋공시({disclosure_info['sentiment']})")
         if investor_current.get("is_stale"):
-            investor_block += (
-                "\n⚠️ _당일 수급 데이터 미집계 — 위 수치는 마지막 거래일 기준(참고용), "
-                "신호점수 계산에선 당일 성분을 중립 처리함_"
-            )
-        if trend_str:
-            investor_block += f"\n{trend_str}"
-        investor_block += "\n_*프로그램: KIS API가 실제 수량을 제공하지 않아 항상 0으로 표시 — 점수 계산에서도 제외(가중치 0%)됨_"
-        # 공매도 비중 (2026-08-28 추가) — 거래대금 상위 50위 밖이면 표시 자체를 생략(위 krx_data.py
-        # 참고: "0%"과 "순위 밖"을 구분 못 하므로 값이 있을 때만 보여줌). 아직 점수 미반영
-        short_info = self._short_interest.get(signal.ticker)
-        if short_info:
-            investor_block += (
-                f"\n🩳 공매도 비중: *{short_info['ratio']:.1f}%* (거래대금 상위50 기준, {short_info['date']})"
-            )
-        # 업종 ETF 대비 상대강도 (2026-08-28 추가) — WATCHLIST_SECTOR_ETF에 매핑된 종목만
-        sector_rs = self._sector_rs.get(signal.ticker)
-        if sector_rs is not None:
-            investor_block += f"\n🏭 업종 ETF 대비 5일 상대강도: *{sector_rs:+.1f}%p*"
+            tags.append("⚠️수급 미집계")
+        tag_str = f"  {' '.join(tags)}" if tags else ""
 
-        # ── 기술적 지표 ──
-        rsi     = ind.get("rsi", 0)
-        macd_h  = ind.get("macd_histogram", 0)
-        bb_pct  = ind.get("bb_pct", 0)
-        ma5     = ind.get("ma5", 0)
-        ma20    = ind.get("ma20", 0)
-        ma60    = ind.get("ma60", 0)
-        macd_dir = "↑" if macd_h > 0 else "↓"
-
-        if ma5 > ma20 > ma60:
-            ma_align = "정배열 ✅"
-        elif ma5 < ma20 < ma60:
-            ma_align = "역배열 ❌"
-        elif signal.current_price > ma20:
-            ma_align = "20일선 위 ▲"
-        else:
-            ma_align = "20일선 아래 ▼"
-
-        tech_block = (
-            f"📈 *기술적 지표*\n"
-            f"RSI: *{rsi:.1f}*  |  MACD 히스토: *{macd_h:+.2f}{macd_dir}*  |  볼린저 %b: *{bb_pct:.3f}*\n"
-            f"이평선: {ma_align}  (MA5 {ma5:,.0f} / MA20 {ma20:,.0f} / MA60 {ma60:,.0f})\n"
-            f"기술점수: {signal.tech_score:+.3f}  |  수급점수: {signal.investor_score:+.3f}"
+        header = (
+            f"{emoji} *{signal.signal_type.value}* "
+            f"{signal.name} ({signal.ticker}{market_tag}) · "
+            f"{signal.current_price:,}원 {change_sign}{change_pct:.2f}% · "
+            f"점수 {signal.score:+.3f} · {now_str}{tag_str}"
         )
 
-        # ── 단기 모멘텀 + 종합 의견 ──
-        momentum_block = ""
-        if opinion_data:
-            mm   = opinion_data.get("minute_momentum", {})
-            idcp = opinion_data.get("intraday_change_pct", 0.0)
-            fmcp = opinion_data.get("five_min_change_pct")
-            op   = opinion_data.get("opinion", "")
-            conf = opinion_data.get("confidence", "보통")
-            cemoji = opinion_data.get("confidence_emoji", "🟡")
-
-            id_sign = "+" if idcp >= 0 else ""
-            id_arrow = "📈" if idcp >= 0 else "📉"
-
-            five_str = ""
-            if fmcp is not None:
-                fm_sign = "+" if fmcp >= 0 else ""
-                fm_arrow = "↑" if fmcp >= 0 else "↓"
-                five_str = f"  |  5분 변화: *{fm_sign}{fmcp:.2f}%* {fm_arrow}"
-
-            if is_after_hours:
-                minute_line = "분봉 추세: 시간외 — 데이터 미제공"
-                rates_line  = ""
-            else:
-                mm_desc = mm.get("description", "분봉 데이터 부족")
-                rates   = mm.get("change_rates", [])
-                rates_str = " → ".join(f"{r:+.2f}%" for r in rates) if rates else "-"
-                minute_line = f"분봉 추세: {mm_desc}"
-                rates_line  = f"\n분봉 변화율: {rates_str}"
-
-            momentum_block = (
-                f"⚡ *단기 모멘텀*\n"
-                f"당일 등락: *{id_sign}{idcp:.2f}%* {id_arrow}{five_str}\n"
-                f"{minute_line}{rates_line}\n"
-                f"\n"
-                f"🧠 *종합 의견*  신뢰도: {cemoji} {conf}\n"
-                f"{op}"
-            )
-
-        # ── 예상 등락률 (경험적 추정, 실측 데이터 검증 전 참고치) ──
-        prediction_block = (
-            f"🔮 *예상 등락률: {signal.expected_return_pct:+.1f}%*\n"
-            f"_{signal.expected_return_basis}_"
-        )
-
-        # ── 판단 근거 (상세 설명) ──
-        bullets = self._build_reason_bullets(signal, investor_current, investor_history)
-        bullet_lines = "\n".join(f"• {b}" for b in bullets) if bullets else ""
-        reason_block = f"📝 *매매 이유*\n{bullet_lines}" if bullet_lines else f"📝 *판단 근거:* {signal.reason}"
-
-        # ── 추천 액션 ──
-        rec_lines = [f"💡 *추천 액션*"]
+        exp_pct = f" · 예상 {signal.expected_return_pct:+.1f}%"
         if rec.get("action") == "매수":
-            rec_lines.append(f"• 매수가: *{rec['buy_price']:,}원* (지정가)  |  수량: *{rec['qty']:,}주*")
-            rec_lines.append(
-                f"• 목표가: *{rec['target']:,}원* ({rec['target_pct']:+.1f}%)  |  "
-                f"손절가: *{rec['stop_loss']:,}원* ({rec['stop_loss_pct']:+.1f}%)  |  _ATR 변동성 기반_"
+            action = (
+                f"매수 {rec['buy_price']:,}원 × {rec['qty']:,}주 · "
+                f"목표 {rec['target']:,}원({rec['target_pct']:+.1f}%) · "
+                f"손절 {rec['stop_loss']:,}원({rec['stop_loss_pct']:+.1f}%)"
+                f"{exp_pct}"
             )
         elif rec.get("action") == "관심":
-            rec_lines.append(f"• 현재가: *{rec['buy_price']:,}원* — 매수 조건 일부 미충족으로 신규 매수는 보류")
-            rec_lines.append(f"• 미충족 사유: {rec.get('unmet_reason') or signal.reason}")
-            rec_lines.append("• 사유 해소되면 매수 후보로 전환")
+            unmet = self._short_reason(rec.get("unmet_reason") or signal.reason)
+            action = (
+                f"관심(매수 보류) {rec['buy_price']:,}원 · 사유 {unmet}{exp_pct}"
+            )
         else:
-            rec_lines.append(f"• 기준가: *{rec['sell_price']:,}원*")
-            rec_lines.append(f"• 보유 중이면 매도 고려  |  미보유 시 신규 매수 금지")
-        rec_block = "\n".join(rec_lines)
+            action = (
+                f"매도 기준 {rec['sell_price']:,}원 · 보유 시 매도{exp_pct}"
+            )
 
-        # ── 조합 ──
-        sep = "─" * 32
-        blocks = [header, sep, vol_block]
-        if order_book_block:
-            blocks += ["", order_book_block]
-        blocks += ["", investor_block, "", tech_block]
-        if momentum_block:
-            blocks += ["", momentum_block]
-        blocks += ["", prediction_block, "", reason_block, "", rec_block, sep, f"⏰ _{now_str}_"]
-        return "\n".join(blocks)
+        lines = [header, action]
+        reason = self._reason_summary(signal, investor_current, investor_history)
+        if reason:
+            lines.append(f"근거 {reason}")
+        return "\n".join(lines)
 
     # ── 단일 종목 분석 ────────────────────────────────────────────
     def _analyze_stock(self, ticker: str, name: str, market: str = "J",
@@ -832,13 +680,19 @@ class RealtimeMonitor:
     )
     SUMMARY_MAX_PER_GROUP = 15   # 그룹당 최대 표시 종목 수 (Slack 메시지 길이 방어)
 
-    def _send_scan_summary(self, scan_signals: dict, total: int):
-        """스캔에서 나온 매수/매도/관심 신호를 한 메시지로 요약 전송 (2026-08-26 추가).
+    def build_scan_summary(self, scan_signals: dict, total: int) -> Optional[str]:
+        """스캔 요약 메시지 문자열을 만든다 (전송은 _send_scan_summary). 신호가 없으면 None.
 
         종목별 상세 알림은 쿨다운(alert_cooldown_sec)에 걸려 일부만 발송되지만, 이 요약은
         **쿨다운과 무관하게 해당 스캔의 모든 비-HOLD 신호를 담는다** — 상세 알림 중복은
-        줄이면서(쿨다운 4시간) 전체 현황은 매 스캔 놓치지 않게 하려는 것이 도입 취지.
-        HOLD는 건수만 표시하고 종목은 나열하지 않음(요약의 목적이 흐려지므로).
+        줄이면서(쿨다운 4시간) 전체 현황은 매 스캔 놓치지 않게 하려는 것이 도입 취지(2026-08-26).
+        HOLD는 나열하지 않음(요약의 목적이 흐려지므로).
+
+        2026-12-01 사용자 요청으로 축약: 헤더 1줄(시각·분석/전체 종목 수·신호 건수·VKOSPI) +
+        그룹별 종목 1줄(종목명·코드·현재가·등락률·점수). 이전 헤더의 "보유 N건"(=HOLD 건수)은
+        결과와 무관한 잡음이라 뺐고, 시장 표시는 코스피가 아닌 종목(코스닥·ETF)에만 붙인다 —
+        워치리스트 대부분이 코스피라 모든 줄에 반복되면 종목명만 짧아지고 정보는 늘지 않았다.
+        VKOSPI는 스캔당 1회 값이라 상세 알림마다 반복하던 것을 이 헤더 한 곳으로 모았다.
         """
         groups: dict[SignalType, list] = {}
         for sig in scan_signals.values():
@@ -847,18 +701,18 @@ class RealtimeMonitor:
             groups.setdefault(sig.signal_type, []).append(sig)
 
         if not groups:
-            return  # 신호가 하나도 없으면 요약 자체를 생략 (매 스캔 "특이사항 없음" 스팸 방지)
+            return None  # 신호가 하나도 없으면 요약 자체를 생략 (매 스캔 "특이사항 없음" 스팸 방지)
 
         now_kst = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%H:%M")
         signal_total = sum(len(v) for v in groups.values())
-        # 2026-08-27 수정: 분모를 processed(스킵/오류 포함 "시도한" 종목 수)가 아니라
-        # len(scan_signals)(실제로 신호가 나온, 즉 분석에 성공한 종목 수)로 바꿈 — processed를
-        # 쓰면 스킵(데이터 부족)·오류 종목까지 "보유"로 잘못 집계돼 보유 건수가 부풀려졌었음
+        # 분모는 processed(스킵/오류 포함 "시도한" 종목 수)가 아니라 len(scan_signals)
+        # (실제로 분석에 성공한 종목 수) — 2026-08-27 수정분 유지
         analyzed = len(scan_signals)
-        lines = [
-            f"📊 *스캔 요약* ({now_kst} KST)",
-            f"{analyzed}/{total}종목 분석 · 신호 {signal_total}건 · 보유 {analyzed - signal_total}건",
-        ]
+        header = f"📊 *스캔* {now_kst} · {analyzed}/{total}종목 · 신호 {signal_total}건"
+        if self._vkospi:
+            vk = self._vkospi
+            header += f" · {vkospi_regime_emoji(vk['value'])}VKOSPI {vk['value']:.1f}"
+        lines = [header]
 
         for stype, label in self._SUMMARY_ORDER:
             items = groups.get(stype)
@@ -868,25 +722,30 @@ class RealtimeMonitor:
             reverse = stype in (SignalType.STRONG_BUY, SignalType.BUY, SignalType.WATCH)
             items.sort(key=lambda s: s.score, reverse=reverse)
 
-            lines.append(f"\n*{label}* ({len(items)})")
+            lines.append(f"\n*{label} {len(items)}*")
             for sig in items[:self.SUMMARY_MAX_PER_GROUP]:
                 # day_pct: 전일 종가 대비 등락률 — technical_indicators.get_technical_score()의
                 # day_return((오늘 종가-전일 종가)/전일 종가), _format_slack_message의 change_pct
                 # (KIS 실시간 전일대비율)와 별개 계산이지만 같은 개념을 가리킴
                 day_pct = (sig.indicators or {}).get("day_return", 0.0) * 100
-                # 종목명 옆 코스피/코스닥 표시 (2026-08-31 추가) — _format_slack_message의
-                # market_tag와 동일한 필드·포맷 재사용
                 market_name = (sig.indicators or {}).get("market_name", "")
-                market_tag = f" · {market_name}" if market_name else ""
+                market_tag = f"·{market_name}" if market_name and market_name != "코스피" else ""
                 lines.append(
-                    f"• {sig.name or sig.ticker} ({sig.ticker}{market_tag}) · "
-                    f"{sig.current_price:,}원 · {day_pct:+.1f}% · 점수 {sig.score:+.2f}"
+                    f"• {sig.name or sig.ticker} ({sig.ticker}{market_tag}) "
+                    f"{sig.current_price:,}원 {day_pct:+.1f}% · 점수 {sig.score:+.2f}"
                 )
             if len(items) > self.SUMMARY_MAX_PER_GROUP:
                 lines.append(f"  … 외 {len(items) - self.SUMMARY_MAX_PER_GROUP}종목")
 
+        return "\n".join(lines)
+
+    def _send_scan_summary(self, scan_signals: dict, total: int):
+        """build_scan_summary()를 슬랙으로 전송. 실패해도 스캔은 계속 진행."""
+        msg = self.build_scan_summary(scan_signals, total)
+        if not msg:
+            return
         try:
-            self._notifier.send_sync("\n".join(lines))
+            self._notifier.send_sync(msg)
         except Exception as e:
             # 요약 실패가 스캔 자체를 망치면 안 됨 — 로그만 남기고 계속
             logger.error(f"스캔 요약 전송 실패: {e}")
@@ -1186,11 +1045,10 @@ class RealtimeMonitor:
             f"쿨다운: {self._cooldown_sec}초"
         )
 
+        # 2026-12-01 축약: 3줄 → 1줄 (루프 모드 시작 알림, 결과만)
         self._notifier.send_sync(
-            f"🟢 *실시간 모니터 시작*\n"
-            f"스캔 대상: 거래량 상위 {self._scan_top_n}개 종목\n"
-            f"스캔 간격: {self._scan_interval // 60}분 | "
-            f"알림 쿨다운: {self._cooldown_sec // 60}분"
+            f"🟢 모니터 시작 · 거래량상위 {self._scan_top_n} + 워치리스트 {len(self._watchlist)}종목 · "
+            f"{self._scan_interval // 60}분 간격 · 쿨다운 {self._cooldown_sec // 60}분"
         )
 
         while self._running:
@@ -1212,7 +1070,7 @@ class RealtimeMonitor:
                 elapsed += 1
 
         logger.info("실시간 모니터 종료")
-        self._notifier.send_sync("🔴 *실시간 모니터 종료*")
+        self._notifier.send_sync("🔴 모니터 종료")
 
     def stop(self):
         self._running = False

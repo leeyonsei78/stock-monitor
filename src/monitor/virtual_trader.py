@@ -178,13 +178,13 @@ class VirtualTrader:
         # astimezone() 인자 없이 호출하면 실행 호스트의 로컬 타임존으로 변환됨(KST 고정 아님) —
         # 현재 운영 중인 GitHub Actions 러너는 UTC 호스트라 "KST"라고 라벨된 시각이 실제로는
         # UTC로 표시되던 문제 (2026-08-26 수정, kis_api.py/auto_trader.py의 동일 유형 수정과 동일 원인)
-        entry_kst = entry_at.astimezone(KST).strftime("%Y-%m-%d %H:%M KST")
         now_kst = now.astimezone(KST).strftime("%Y-%m-%d %H:%M KST")
+        # 2026-12-01 축약: 4줄 → 2줄 (결과만 — 종목·청산사유·수익률·가격·보유일수·청산시각).
+        # 진입 시각은 화면에서 빼고 청산 시각만 남김(진입 시각은 DB virtual_position.entry_at에 그대로 있음)
         msg = (
-            f"💰 *[가상매매 청산] {pos['name']} ({pos['ticker']})*\n"
-            f"진입: {entry_kst} @ {entry_price:,}원 ({pos['qty']}주, {pos['signal_type']} 신호 기준)\n"
-            f"청산: {now_kst} @ {exit_price:,}원 ({EXIT_REASON_LABEL.get(exit_reason, exit_reason)})\n"
-            f"보유: {hold_days}거래일 | 수익률: {return_pct:+.1f}%"
+            f"💰 *가상매매 청산* {pos['name']} ({pos['ticker']}) · "
+            f"{EXIT_REASON_LABEL.get(exit_reason, exit_reason)} · {return_pct:+.1f}% ({hold_days}거래일)\n"
+            f"{entry_price:,}원 → {exit_price:,}원 · {pos['qty']}주 · {now_kst}"
         )
         self._notifier.send_sync(msg)
         logger.info(f"[{pos['ticker']}] 가상매매 청산: {exit_reason} 수익률 {return_pct:+.2f}%")

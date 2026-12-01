@@ -36,10 +36,8 @@ async def buy(req: TradeRequest):
             result = api.buy_market(req.ticker, req.quantity)
 
         _notifier.send_sync(
-            f"🛒 *수동 매수 주문*\n"
-            f"종목: {req.ticker} | 수량: {req.quantity}주 | "
-            f"가격: {'시장가' if req.price == 0 else f'{req.price:,}원'}\n"
-            f"주문번호: {result.get('order_no', '-')}"
+            f"🛒 *수동 매수* {req.ticker} · {req.quantity}주 · "
+            f"{'시장가' if req.price == 0 else f'{req.price:,}원'} · 주문 `{result.get('order_no', '-')}`"
         )
         return {"ok": True, "order": result}
     except Exception as e:
@@ -57,10 +55,8 @@ async def sell(req: TradeRequest):
             result = api.sell_market(req.ticker, req.quantity)
 
         _notifier.send_sync(
-            f"💸 *수동 매도 주문*\n"
-            f"종목: {req.ticker} | 수량: {req.quantity}주 | "
-            f"가격: {'시장가' if req.price == 0 else f'{req.price:,}원'}\n"
-            f"주문번호: {result.get('order_no', '-')}"
+            f"💸 *수동 매도* {req.ticker} · {req.quantity}주 · "
+            f"{'시장가' if req.price == 0 else f'{req.price:,}원'} · 주문 `{result.get('order_no', '-')}`"
         )
         return {"ok": True, "order": result}
     except Exception as e:

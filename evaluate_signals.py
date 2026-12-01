@@ -151,22 +151,26 @@ def main():
     _send_summary(evaluated_1d, evaluated_3d)
 
 
-def _send_summary(evaluated_1d: list[dict], evaluated_3d: list[dict]):
-    if not evaluated_1d and not evaluated_3d:
-        logger.info("오늘 신규 평가 대상 없음")
-        return
+def build_summary(evaluated_1d: list[dict], evaluated_3d: list[dict], now: datetime | None = None) -> str:
+    """신호 성과 평가 메시지 생성 (순수 함수 — 전송은 _send_summary).
+
+    2026-12-01 사용자 요청으로 축약: 라벨 줄 + 매수/매도 줄 + 예상등락률 줄로 3줄씩이던 것을
+    한 줄로 합쳤다(계산식·수치는 동일). 이 평가는 매일 evaluate_signals.yml이 1회 실행.
+    """
+    now = now or datetime.now(KST)
 
     def summarize(label: str, rows: list[dict]) -> str:
         if not rows:
-            return f"*{label}*: 대상 없음"
-        lines = [f"*{label}* (총 {len(rows)}건)"]
+            return f"{label} 대상 없음"
+        parts = []
         for name, types in [("매수", BUY_TYPES), ("매도", SELL_TYPES)]:
             group = [r for r in rows if r["signal_type"] in types]
             if not group:
                 continue
             hits = sum(1 for r in group if is_hit(r["signal_type"], r["return_pct"]))
             avg = sum(r["return_pct"] for r in group) / len(group)
-            lines.append(f"  {name} {len(group)}건 — 적중 {hits}/{len(group)} | 평균 {avg:+.2f}%")
+            pct = f"{hits / len(group) * 100:.0f}%"
+            parts.append(f"{name} {hits}/{len(group)} ({pct}) 평균 {avg:+.2f}%")
 
         # 예상 등락률(ATR×신호강도 경험적 추정) 정확도 — 실제 수익률과 비교
         pred_rows = [r for r in rows if r.get("expected_return_pct") is not None]
@@ -177,18 +181,24 @@ def _send_summary(evaluated_1d: list[dict], evaluated_3d: list[dict]):
                 1 for r in pred_rows
                 if (r["return_pct"] >= 0) == (r["expected_return_pct"] >= 0)
             )
-            lines.append(
-                f"  🔮 예상등락률 정확도 ({len(pred_rows)}건) — "
-                f"방향적중 {dir_hits}/{len(pred_rows)} | 평균오차(MAE) {mae:.2f}%p"
+            parts.append(
+                f"예상 {dir_hits}/{len(pred_rows)} ({dir_hits / len(pred_rows) * 100:.0f}%) MAE {mae:.2f}%p"
             )
-        return "\n".join(lines)
+        return f"{label} {len(rows)}건 — " + " · ".join(parts)
 
-    now_str = datetime.now(KST).strftime("%Y-%m-%d %H:%M KST")
-    msg = (
-        f"📊 *신호 성과 평가* — {now_str}\n\n"
-        f"{summarize('1일차 결과', evaluated_1d)}\n\n"
-        f"{summarize('3일차 결과', evaluated_3d)}"
+    return (
+        f"📊 *신호 성과 평가* — {now.strftime('%Y-%m-%d %H:%M')}\n"
+        f"{summarize('1일차', evaluated_1d)}\n"
+        f"{summarize('3일차', evaluated_3d)}"
     )
+
+
+def _send_summary(evaluated_1d: list[dict], evaluated_3d: list[dict]):
+    if not evaluated_1d and not evaluated_3d:
+        logger.info("오늘 신규 평가 대상 없음")
+        return
+
+    msg = build_summary(evaluated_1d, evaluated_3d)
 
     print(msg)
     slack_token = os.getenv("SLACK_BOT_TOKEN")

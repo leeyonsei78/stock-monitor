@@ -42,6 +42,10 @@ class TradeSignal:
     investor_detail: dict = field(default_factory=dict)
 
     def to_slack_message(self) -> str:
+        """자동매매 체결 알림용 요약 메시지 — 3줄(종목·신호/액션/근거).
+        2026-12-01 사용자 요청으로 축약: 이전엔 기술지표·투자자 동향·판단근거 전문을 12줄로 보냈는데,
+        Slack 알림은 "핵심 결과만" 보이도록 하고 상세 값은 DB(stock_signal_log)에 남긴다.
+        같은 방향으로 realtime_monitor._format_slack_message도 축약됨."""
         emoji = {
             SignalType.STRONG_BUY: "🚀",
             SignalType.BUY: "📈",
@@ -51,35 +55,26 @@ class TradeSignal:
             SignalType.STRONG_SELL: "🔴",
         }[self.signal_type]
 
-        ind = self.indicators
-        inv = self.investor_detail
-
         lines = [
-            f"{emoji} *[{self.signal_type.value}]* {self.name} ({self.ticker})",
-            f"현재가: {self.current_price:,}원 | 신호점수: {self.score:+.3f}",
-            f"",
-            f"*기술적 지표 (점수: {self.tech_score:+.3f})*",
-            f"• RSI: {ind.get('rsi', '-')} | MACD 히스토그램: {ind.get('macd_histogram', '-')}",
-            f"• 볼린저 %b: {ind.get('bb_pct', '-')} | 거래량 비율: {ind.get('volume_ratio', '-')}x",
-            f"• MA5/20/60: {ind.get('ma5', 0):,.0f} / {ind.get('ma20', 0):,.0f} / {ind.get('ma60', 0):,.0f}",
-            f"",
-            f"*투자자 동향 (점수: {self.investor_score:+.3f})*",
-            f"• {inv.get('current', {}).get('summary', '-')}",
-            f"• {inv.get('history', {}).get('trend', '-')}",
-            f"",
-            f"*예상 등락률:* {self.expected_return_pct:+.1f}%",
-            f"_({self.expected_return_basis})_",
-            f"",
-            f"*판단 근거:* {self.reason}",
+            f"{emoji} *{self.signal_type.value}* {self.name} ({self.ticker}) · "
+            f"{self.current_price:,}원 · 점수 {self.score:+.3f}",
         ]
+
         if self.recommended_qty > 0:
-            lines.append(f"*추천 수량:* {self.recommended_qty:,}주")
             target = int(self.current_price * (1 + self.take_profit_pct / 100))
             stop = int(self.current_price * (1 + self.stop_loss_pct / 100))
             lines.append(
-                f"*목표가:* {target:,}원 ({self.take_profit_pct:+.1f}%)  |  "
-                f"*손절가:* {stop:,}원 ({self.stop_loss_pct:+.1f}%)"
+                f"매수 {self.recommended_qty:,}주 · 목표 {target:,}원({self.take_profit_pct:+.1f}%) · "
+                f"손절 {stop:,}원({self.stop_loss_pct:+.1f}%) · 예상 {self.expected_return_pct:+.1f}%"
             )
+        else:
+            lines.append(f"예상 {self.expected_return_pct:+.1f}%")
+
+        reason = (self.reason or "").strip()
+        if len(reason) > 200:
+            reason = reason[:199].rstrip() + "…"
+        if reason:
+            lines.append(f"근거 {reason}")
         return "\n".join(lines)
 
 

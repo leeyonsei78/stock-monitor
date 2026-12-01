@@ -73,8 +73,10 @@ class AutoTrader:
             self._watchlist = filtered[:self._trade_cfg["max_stocks"] * 3]
             logger.info(f"감시 종목 선정: {len(self._watchlist)}개")
             names = [f"{s['name']}({s['ticker']})" for s in self._watchlist[:10]]
+            # 2026-12-01 축약: 종목당 1줄(최대 10줄) → 한 줄
             await self._notifier.send(
-                f"🔍 *오늘의 감시 종목 (상위 {len(self._watchlist)}개)*\n" + "\n".join(names)
+                f"🔍 *감시 종목* {len(self._watchlist)}개 — " + ", ".join(names)
+                + (" 외" if len(self._watchlist) > 10 else "")
             )
         except Exception as e:
             logger.error(f"스크리닝 오류: {e}")

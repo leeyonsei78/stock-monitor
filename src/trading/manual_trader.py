@@ -62,11 +62,8 @@ class ManualTrader:
             cost = self._order_mgr.cost_estimate(side, price or current_price, order.quantity)
 
             msg = (
-                f"✅ *{side_str} 주문 완료* (by @{user})\n"
-                f"종목: {name}({ticker})\n"
-                f"수량: {order.quantity:,}주 | 가격: {price_str}\n"
-                f"주문번호: `{order.order_no}`\n"
-                f"예상 {'비용' if side == 'BUY' else '수령액'}: {cost['total']:,.0f}원"
+                f"✅ *{side_str} 주문 체결* {name}({ticker}) · {order.quantity:,}주 · {price_str}\n"
+                f"주문번호 `{order.order_no}` · 예상 {'비용' if side == 'BUY' else '수령액'} {cost['total']:,.0f}원 (by @{user})"
             )
             self._notifier.send_sync(msg)
             logger.info(f"수동 주문 완료 [{user}]: {side} {ticker} {order.quantity}주")
@@ -126,13 +123,12 @@ class ManualTrader:
             results.sort(key=lambda x: x[0], reverse=True)
             top5 = results[:5]
 
-            lines = ["🎯 *AI 추천 종목 TOP 5*\n"]
+            lines = ["🎯 *AI 추천 TOP 5*"]
             for rank, (score, sig) in enumerate(top5, 1):
+                # 2026-12-01 축약: 종목당 3줄 → 1줄 (종목명·코드·점수·신호·현재가)
                 lines.append(
-                    f"{rank}. *{sig.name}* ({sig.ticker})\n"
-                    f"   점수: {score:+.3f} | {sig.signal_type.value} | {sig.current_price:,}원\n"
-                    f"   RSI: {sig.indicators.get('rsi', '-')} | "
-                    f"수급: {sig.investor_detail.get('current', {}).get('summary', '-')}"
+                    f"{rank}. {sig.name} ({sig.ticker}) {sig.current_price:,}원 · "
+                    f"{sig.signal_type.value} · 점수 {score:+.3f}"
                 )
             return "\n".join(lines)
 
@@ -144,10 +140,7 @@ class ManualTrader:
         """슬랙 봇 시작 (백그라운드 스레드)"""
         self._order_mgr.sync_balance_from_api()
         self._bot.start()
-        self._notifier.send_sync(
-            "🖐️ *수동 매매 모드 시작*\n"
-            "`/trade help` 로 명령어를 확인하세요."
-        )
+        self._notifier.send_sync("🖐️ 수동 매매 모드 시작 — `/trade help`로 명령어 확인")
         logger.info("수동 매매 모드 시작")
 
     def stop(self):

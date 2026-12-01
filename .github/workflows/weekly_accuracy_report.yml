@@ -3,7 +3,7 @@ name: 주간 신호 정확도 리포트
 on:
   schedule:
     # 매주 금요일 18:30 KST = UTC 09:30 (evaluate_signals.yml 18:10 실행 이후)
-    - cron: '30 9 * * 5'
+    - cron: '30 7 * * 5'
   workflow_dispatch:  # 수동 실행 버튼
 
 jobs:

@@ -17,7 +17,30 @@ from src.utils.logger import setup_logger
 logger = setup_logger("run_once")
 
 MARKET_OPEN  = (8, 0)    # 장전 시간외 시작 (08:00 버퍼 트리거 포함)
-MARKET_CLOSE = (18, 0)   # 시간외 종료
+MARKET_CLOSE = (18, 0)   # 시간외 종료 (수동 실행 상한)
+
+# 자동 스케줄(schedule) 실행 상한 — 정규장 마감 15:30 KST
+# 마감 이후 자동 실행은 슬랙 알림을 보내지 않고 즉시 정상 종료한다(2026-12-07).
+# 수동 실행(workflow_dispatch)은 16:00 마감 정시 비교 등을 위해 MARKET_CLOSE까지 그대로 동작한다.
+SCHEDULE_CLOSE = (15, 30)
+
+
+def should_skip_scheduled_run(event_name: str | None, now: datetime) -> bool:
+    """자동 스케줄 실행이면 정규장 마감(SCHEDULE_CLOSE, KST) 이후 슬랙 알림 없이 건너뛴다.
+
+    event_name: GitHub Actions의 GITHUB_EVENT_NAME (schedule / workflow_dispatch / 없음)
+    now:        KST 기준 현재 시각
+    """
+    if event_name != "schedule":
+        return False
+    return (now.hour, now.minute) >= SCHEDULE_CLOSE
+
+
+def is_after_schedule_close() -> bool:
+    """현재 실행이 '마감 이후 자동 스케줄'인지 (환경변수·현재 시각으로 판단)."""
+    return should_skip_scheduled_run(
+        os.getenv("GITHUB_EVENT_NAME"), datetime.now(ZoneInfo("Asia/Seoul"))
+    )
 
 
 def is_market_open() -> bool:
@@ -32,7 +55,17 @@ def is_market_open() -> bool:
 
 
 def main():
-    # 장 시간 체크 (GitHub Actions 크론이 UTC 기준이라 코드에서도 확인)
+    # 1) 자동 스케줄은 정규장 마감(15:30 KST) 이후 알림 중단 — 수동 실행은 영향 없음
+    #    (2026-12-07: cron이 17:50 KST까지 남아 있어 마감 후 슬랙 알림이 오던 문제)
+    if is_after_schedule_close():
+        now_kst = datetime.now(ZoneInfo("Asia/Seoul"))
+        logger.info(
+            f"정규장 마감 이후 스케줄 실행 ({now_kst.strftime('%H:%M KST')}, "
+            f"event={os.getenv('GITHUB_EVENT_NAME')}) - 슬랙 알림 없이 종료"
+        )
+        return
+
+    # 2) 장 시간 체크 (GitHub Actions 크론이 UTC 기준이라 코드에서도 확인)
     if not is_market_open():
         logger.info(f"장 외 시간 ({datetime.now(ZoneInfo('Asia/Seoul')).strftime('%H:%M KST')}) - 종료")
         return

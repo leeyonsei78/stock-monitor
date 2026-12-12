@@ -104,6 +104,14 @@ def main():
             skipped_stale += 1
             continue
 
+        # 2026-12-12: 장중 가집계(provisional)는 잠정치라 확정 일별 아카이브에 섞으면 안 된다.
+        # 이 워크플로는 18:00 KST(마감 후) 실행이라 정상 경로에선 발생하지 않지만, 수동 실행을
+        # 장중에 돌리는 경우(workflow_dispatch)를 막기 위해 명시적으로 건너뛴다.
+        if current.get("source") == "provisional":
+            logger.info(f"[{ticker}] 장중 가집계 상태 — 확정 일별 아카이브에는 저장하지 않음")
+            skipped_stale += 1
+            continue
+
         ok = store.upsert_investor_archive(
             ticker=ticker,
             name=name,

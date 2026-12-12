@@ -37,6 +37,20 @@ def _safe_float(v, default: float = 0.0) -> float:
     return float(v)
 
 
+# ── 장중 외국인·기관 추정가집계 (2026-12-12 추가) ──────────────────────────
+# TR HHPTJ04160200 (종목별 외인·기관 추정가집계, [v1_국내주식-046])
+#   path: /uapi/domestic-stock/v1/quotations/investor-trend-estimate
+#   요청: MKSC_SHRN_ISCD (FID_ 접두어 없음 — KIS 공식 예제 examples_llm/.../investor_trend_estimate.py 확인)
+#   응답: output2 배열의 시간대별 누적 가집계(외국인/기관/합산 순매수 **수량**)
+#         bsop_hour_gb 1=09:30, 2=10:00, 3=11:20, 4=13:20, 5=14:30 입력분
+#   실계좌(실전 도메인)에서만 동작하고, 증권사 직원이 장중에 집계/입력한 값을 단순 누계한 잠정치다.
+#   기존 FHKST01010900(확정 투자자 동향)은 장 종료 후에나 당일 행이 채워져서, 장중에는 늘 전일 값으로
+#   대체돼 왔다(is_stale=True → 당일 수급 성분 중립 처리). 이 TR이 그 빈칸을 채운다.
+PROVISIONAL_TR_ID = "HHPTJ04160200"
+PROVISIONAL_PATH = "/uapi/domestic-stock/v1/quotations/investor-trend-estimate"
+PROVISIONAL_SLOTS = {"1": "09:30", "2": "10:00", "3": "11:20", "4": "13:20", "5": "14:30"}
+
+
 def _default_token_store():
     """토큰 캐시용 SupabaseSignalStore를 자동 생성 (자격증명 없으면 None).
 
@@ -78,6 +92,16 @@ class KISApi:
         self._app_secret = os.getenv("KIS_APP_SECRET")
         self._account_no = os.getenv("KIS_ACCOUNT_NO")
         self._is_mock = os.getenv("KIS_IS_MOCK", "true").lower() == "true"
+        # 장중 가집계 사용 여부 (기본 켜짐) — 실전 도메인이 아닐 때는 어차피 TR이 거부되므로
+        # 호출 자체를 생략한다. 끄고 싶으면 KIS_PROVISIONAL_SUPPLY=false.
+        self._provisional_enabled = (
+            os.getenv("KIS_PROVISIONAL_SUPPLY", "true").lower() == "true" and not self._is_mock
+        )
+        # 토큰 캐시를 모의/실전으로 분리하기 위한 환경 태그 (2026-12-12)
+        # 같은 appkey가 아니라도 Supabase 토큰 캐시 테이블은 한 행(id=1)뿐이라, 모의투자 시절
+        # 저장된 토큰을 실전 도메인 요청에 그대로 쓰면 401로 전 종목 조회가 죽는다. 저장 시
+        # "real:<token>" / "mock:<token>" 접두어를 붙여 서로 덮어쓰지 않게 한다.
+        self._env_tag = "mock" if self._is_mock else "real"
 
         # 주문/잔고: mock 환경이면 mock URL
         self._base_url = self._cfg["mock_base_url"] if self._is_mock else self._cfg["real_base_url"]
@@ -100,7 +124,7 @@ class KISApi:
 
         # 2) Supabase 캐시 확인 (GitHub Actions 실행 간 재사용 — 1일 1회 발급 제한 회피)
         if self._store:
-            cached_token, cached_expires = self._store.get_access_token()
+            cached_token, cached_expires = self._store.get_access_token(env_tag=self._env_tag)
             if cached_token and cached_expires and datetime.now(timezone.utc) < cached_expires:
                 logger.info("Supabase 캐시 토큰 재사용")
                 self._access_token = cached_token
@@ -126,7 +150,7 @@ class KISApi:
         )
         # Supabase에 저장 (다음 실행에서 재사용)
         if self._store:
-            self._store.save_access_token(self._access_token, self._token_expires_at)
+            self._store.save_access_token(self._access_token, self._token_expires_at, env_tag=self._env_tag)
         logger.info("토큰 발급 성공")
         return self._access_token
 
@@ -526,12 +550,86 @@ class KISApi:
         return result
 
     # ── 투자자 동향 ──────────────────────────────────────────────
+    @staticmethod
+    def _in_provisional_window(now: Optional[datetime] = None) -> bool:
+        """장중 가집계 조회 시간대인지 (KST 평일 08:30~15:31).
+
+        가집계 입력시각이 외국인 09:30/11:20/13:20/14:30, 기관 10:00/11:20/13:20/14:30 이라
+        09:00 개장 직후에는 아직 첫 입력분이 없다(빈 응답 → 기존 동작으로 자연 폴백).
+        주말·공휴일에는 응답이 비거나 전일 값만 오므로 호출 자체를 하지 않는다(호출 수 절약).
+        """
+        now = now or datetime.now(ZoneInfo("Asia/Seoul"))
+        if now.weekday() >= 5:
+            return False
+        minutes = now.hour * 60 + now.minute
+        return 8 * 60 + 30 <= minutes <= 15 * 60 + 31
+
+    def get_investor_estimate(self, ticker: str) -> dict:
+        """장중 외국인·기관 추정가집계(잠정치) 1종목 조회 — TR HHPTJ04160200.
+
+        반환 dict:
+          available   : bool — 오늘 입력분이 실제로 있었는지
+          foreign     : 외국인 순매수 수량(가집계, 주)
+          institution : 기관 순매수 수량(가집계, 주)
+          sum         : 합산 순매수 수량(가집계, 주)
+          slot        : "09:30"~"14:30" 중 응답의 최신 입력구분을 시각으로 푼 라벨
+          rows        : 응답 행 수 (진단용)
+          error       : 실패 시 사유 문자열 (있으면 available=False)
+
+        ⚠️ 이 TR은 실계좌(실전 도메인) 전용이라 모의투자 도메인/모의 키로는 거부된다.
+        실패는 예외로 올리지 않고 available=False로 돌려준다 — 장중 가집계가 없어도
+        기존 확정치 기반 동작(전일치 대체 + is_stale 처리)으로 안전하게 degrade되어야 하기 때문.
+        (2026-12-12, 필드명은 KIS 공식 예제 examples_llm/domestic_stock/investor_trend_estimate/의
+         chk_*.py COLUMN_MAPPING 으로 확인: bsop_hour_gb/frgn_fake_ntby_qty/orgn_fake_ntby_qty/sum_fake_ntby_qty)
+        """
+        empty = {"available": False, "foreign": 0, "institution": 0, "sum": 0, "slot": "", "rows": 0}
+        if not self._provisional_enabled:
+            return {**empty, "error": "disabled (KIS_PROVISIONAL_SUPPLY=false 또는 모의투자 환경)"}
+        try:
+            data = self._get(
+                PROVISIONAL_PATH,
+                PROVISIONAL_TR_ID,
+                {"MKSC_SHRN_ISCD": ticker},
+                base=self._quote_url,
+            )
+        except Exception as e:  # noqa: BLE001 - 실패는 폴백으로 흡수
+            logger.warning(f"[{ticker}] 장중 가집계 조회 실패 — 기존 확정치 동작으로 폴백: {e}")
+            return {**empty, "error": str(e)[:200]}
+
+        rows = data.get("output2") or []
+        if not rows:
+            return {**empty, "error": "output2 비어 있음 (장 시작 전·입력 전·휴장일 가능)"}
+
+        def _slot_num(row: dict) -> int:
+            try:
+                return int(str(row.get("bsop_hour_gb") or "0"))
+            except ValueError:
+                return 0
+
+        row = max(rows, key=_slot_num)  # 최신 입력분(가장 늦은 시각) 사용
+        gb = str(row.get("bsop_hour_gb") or "")
+        return {
+            "available": True,
+            "foreign": _safe_int(row.get("frgn_fake_ntby_qty")),
+            "institution": _safe_int(row.get("orgn_fake_ntby_qty")),
+            "sum": _safe_int(row.get("sum_fake_ntby_qty")),
+            "slot": PROVISIONAL_SLOTS.get(gb, gb),
+            "rows": len(rows),
+        }
+
     def get_investor_data(self, ticker: str, market: str = "J") -> tuple[dict, list[dict]]:
         """투자자 당일 + 히스토리를 FHKST01010900 한 번 호출로 반환.
         FHKST01010800(inquire-daily-investor)은 404 오류로 사용 불가 (2026-08-19 확인).
         FHKST01010900 output: 30개 행, row[0]=당일(또는 최근 거래일), 이하 과거 순.
         응답 필드: frgn_ntby_qty / orgn_ntby_qty / prsn_ntby_qty (pgtr 없음 → program=0).
         반환: (current_dict, history_list_asc)
+
+        2026-12-12 추가 — 장중 가집계("가집계" overlay):
+          당일 확정치가 아직 미집계(row[0]이 전부 0 → 전일 행으로 대체)인 상태에서 장중이면
+          TR HHPTJ04160200(종목별 외인·기관 추정가집계)로 **오늘의 잠정 수급**을 받아 current를 대체한다.
+          · current["source"]: "confirmed"(당일 확정) / "provisional"(장중 가집계) / "stale"(전일치 대체)
+          · 가집계에는 개인·프로그램 수량이 없어 individual/program 은 0(중립)으로 둔다.
+          · 가집계 조회가 실패하거나 아직 입력 전이면 기존 그대로 is_stale=True 동작으로 폴백한다.
         """
         data = self._get(
             "/uapi/domestic-stock/v1/quotations/inquire-investor",
@@ -552,9 +650,11 @@ class KISApi:
         # ── 당일 (non-zero 행 우선) ──────────────────────────────
         current = {"foreign": 0, "institution": 0, "individual": 0, "program": 0, "is_stale": False}
         current_date = ""
+        found = False   # 비어있지 않은 행을 하나라도 찾았는지 (2026-12-12 — 출처 태그용)
         for i, row in enumerate(out):
             parsed = _parse_row(row)
             if any(parsed.values()):
+                found = True
                 current = parsed
                 current_date = row.get("stck_bsop_date", "")
                 if i > 0:
@@ -570,7 +670,6 @@ class KISApi:
                 break
         if not any(v for k, v in current.items() if k != "is_stale"):
             logger.warning(f"[{ticker}] 투자자 데이터 전부 0. raw: {out[:1]}")
-
         # ── 히스토리 (첫 행=오늘 자리 제외, 날짜 오름차순) ─────────────────
         # current_date로 매칭해서 제외하면, "당일 미집계 → 전일 데이터 대체" 상황에서
         # 대체에 쓰인 실제 과거 거래일이 히스토리에서도 함께 빠지고 대신 진짜 오늘(전부 0)
@@ -588,6 +687,29 @@ class KISApi:
             except Exception:
                 pass
         history.sort(key=lambda x: x["date"])
+
+        # ── 장중 가집계 overlay (2026-12-12) ──────────────────────
+        # 당일 확정치가 미집계(is_stale)이고 장중 시간대일 때만 시도한다.
+        # 확정치가 이미 당일 행으로 들어온 뒤(마감 후)에는 가집계를 부르지 않는다(호출 절약).
+        current["source"] = "stale" if current["is_stale"] else ("confirmed" if found else "none")
+        if (current["is_stale"] or not found) and self._in_provisional_window():
+            est = self.get_investor_estimate(ticker)
+            if est.get("available"):
+                current.update({
+                    "foreign": est["foreign"],
+                    "institution": est["institution"],
+                    "individual": 0,   # 가집계 TR 미제공 — 중립 처리
+                    "program": 0,
+                    "is_stale": False,  # 오늘(잠정) 수급이므로 미집계 아님
+                    "source": "provisional",
+                    "provisional_slot": est.get("slot", ""),
+                    "provisional_sum": est.get("sum", 0),
+                })
+                logger.info(
+                    f"[{ticker}] 당일 확정치 미집계 → 장중 가집계 사용 "
+                    f"(외국인 {est['foreign']:+,}주 / 기관 {est['institution']:+,}주, "
+                    f"{est.get('slot') or '?'} 입력분)"
+                )
 
         return current, history
 

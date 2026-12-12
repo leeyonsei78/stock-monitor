@@ -22,6 +22,7 @@ from src.notification.slack_bot import SlackNotifier
 from src.monitor.virtual_trader import VirtualTrader
 from src.utils.logger import setup_logger
 from src.utils.market_regime import vkospi_regime_label, vkospi_regime_emoji
+from src.utils.experiment import experiment_phase, phase_short
 
 logger = setup_logger("monitor")
 
@@ -200,6 +201,8 @@ class RealtimeMonitor:
         bid_ask_ratio: Optional[float] = None,
         execution_strength: Optional[float] = None,
         search_rank: Optional[int] = None,
+        supply_source: Optional[str] = None,
+        experiment_phase: Optional[str] = None,
     ):
         if self._store:
             vkospi_value = self._vkospi["value"] if self._vkospi else None
@@ -220,6 +223,7 @@ class RealtimeMonitor:
                 disclosure_info is not None,
                 disclosure_info["sentiment"] if disclosure_info else None,
                 per, pbr, bid_ask_ratio, execution_strength, search_rank,
+                supply_source, experiment_phase,
             )
         else:
             self._last_alert[ticker] = (signal_type.value, datetime.now())
@@ -335,6 +339,9 @@ class RealtimeMonitor:
         prog    = investor_current.get("program", 0)
         fstreak = investor_history.get("foreign_streak", 0)
         istreak = investor_history.get("institution_streak", 0)
+        # 장중 가집계(잠정치)로 계산된 수급이면 숫자 옆에 "(가집계)"를 붙인다 (2026-12-12).
+        # 확정치와 섞여 한 문장에 나오는데 같은 확신도로 읽히면 안 되기 때문.
+        prov_tag = "(가집계)" if investor_current.get("source") == "provisional" else ""
 
         # RSI
         if rsi <= 20:
@@ -351,18 +358,18 @@ class RealtimeMonitor:
         # 외국인
         if fgn > 0:
             streak_txt = f", {fstreak}일 연속 순매수 지속 중" if fstreak >= 2 else ""
-            bullets.append(f"외국인이 {fgn:+,}주 순매수{streak_txt}")
+            bullets.append(f"외국인이 {fgn:+,}주 순매수{prov_tag}{streak_txt}")
         elif fgn < 0:
             streak_txt = f", {abs(fstreak)}일 연속 순매도 지속 중" if fstreak <= -2 else ""
-            bullets.append(f"외국인이 {fgn:+,}주 순매도{streak_txt}")
+            bullets.append(f"외국인이 {fgn:+,}주 순매도{prov_tag}{streak_txt}")
 
         # 기관
         if inst > 0:
             streak_txt = f", {istreak}일 연속 순매수" if istreak >= 2 else ""
-            bullets.append(f"기관이 {inst:+,}주 순매수{streak_txt}")
+            bullets.append(f"기관이 {inst:+,}주 순매수{prov_tag}{streak_txt}")
         elif inst < 0:
             streak_txt = f", {abs(istreak)}일 연속 순매도" if istreak <= -2 else ""
-            bullets.append(f"기관이 {inst:+,}주 순매도{streak_txt}")
+            bullets.append(f"기관이 {inst:+,}주 순매도{prov_tag}{streak_txt}")
 
         # 프로그램
         if prog > 0 and is_buy:
@@ -473,7 +480,15 @@ class RealtimeMonitor:
         disclosure_info = self._disclosures.get(signal.ticker)
         if disclosure_info:
             tags.append(f"📋공시({disclosure_info['sentiment']})")
-        if investor_current.get("is_stale"):
+        # 수급 데이터 출처 표시 (2026-12-12 추가) — 장중 추정가집계(TR HHPTJ04160200)를 쓰면
+        # "가집계"와 입력시각을, 확정치면 아무 표시도 하지 않고(기본값), 수급 자체가 없으면
+        # 기존처럼 "수급 미집계"를 붙인다. 사용자가 "이 숫자가 확정인지 잠정인지"를 슬랙에서
+        # 바로 알 수 있어야 한다는 요청으로 추가.
+        supply_source = investor_current.get("source", "")
+        if supply_source == "provisional":
+            slot = investor_current.get("provisional_slot") or ""
+            tags.append(f"📈수급 가집계({slot})" if slot else "📈수급 가집계")
+        elif investor_current.get("is_stale"):
             tags.append("⚠️수급 미집계")
         tag_str = f"  {' '.join(tags)}" if tags else ""
 
@@ -650,6 +665,8 @@ class RealtimeMonitor:
             order_book.get("bid_ask_ratio") if order_book else None,
             execution_strength,
             search_rank_info["rank"] if search_rank_info else None,
+            # 논문 V1/V2 구간 구분용 기록 (2026-12-12) — 신호 판정에는 미사용
+            investor_current.get("source"), experiment_phase(),
         )
         logger.info(
             f"[{ticker}] {name} 알림 전송 → {signal.signal_type.value} "
@@ -709,6 +726,17 @@ class RealtimeMonitor:
         # (실제로 분석에 성공한 종목 수) — 2026-08-27 수정분 유지
         analyzed = len(scan_signals)
         header = f"📊 *스캔* {now_kst} · {analyzed}/{total}종목 · 신호 {signal_total}건"
+        # 수급 데이터 현황 표시 (2026-12-12 추가) — 사용자가 "Slack에 수급 내용이 없다"고 한 지점을
+        # 매 스캔마다 명시적으로 보여준다. V2(12/14~)에는 장중 가집계가 들어오므로
+        # "가집계 N/M"으로 몇 종목이 잠정치 기반으로 분석됐는지 드러낸다.
+        prov_count = sum(
+            1 for s in scan_signals.values()
+            if (((s.investor_detail or {}).get("current") or {}).get("raw") or {}).get("source") == "provisional"
+        )
+        if prov_count:
+            header += f" · 📈수급 가집계 {prov_count}/{analyzed}"
+        if phase_short() == "V2":
+            header += " · V2"
         if self._vkospi:
             vk = self._vkospi
             header += f" · {vkospi_regime_emoji(vk['value'])}VKOSPI {vk['value']:.1f}"

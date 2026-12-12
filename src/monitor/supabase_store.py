@@ -57,6 +57,9 @@ class SupabaseSignalStore:
         "sp500_change_pct", "usdkrw_change_pct", "short_interest_ratio", "has_disclosure",
         "disclosure_sentiment", "per", "pbr", "bid_ask_ratio", "execution_strength",
         "search_rank",
+        # 2026-12-12 추가 — 논문 V1/V2 구간과 수급 데이터 출처 구분용
+        # (supabase_migration_2026-12-12.sql 적용 전에는 위 컬럼별 재시도 로직이 자동으로 제외한다)
+        "supply_source", "experiment_phase",
     )
 
     def save_signal(
@@ -80,6 +83,8 @@ class SupabaseSignalStore:
         bid_ask_ratio: Optional[float] = None,
         execution_strength: Optional[float] = None,
         search_rank: Optional[int] = None,
+        supply_source: Optional[str] = None,
+        experiment_phase: Optional[str] = None,
     ):
         row = {
             "ticker": ticker,
@@ -134,6 +139,12 @@ class SupabaseSignalStore:
         # 정보성 기록, 위 지표들과 동일 원칙(아직 점수엔 미반영). 순위 밖이면 None(0등이 아님)
         if search_rank is not None:
             row["search_rank"] = search_rank
+        # 수급 데이터 출처(confirmed/provisional/stale) + 실험 구간(v1_confirmed_only/v2_provisional_supply)
+        # — 2026-12-12 추가. 논문에서 V1(장중 수급 없음)과 V2(장중 가집계 반영) 표본을 나누는 기준.
+        if supply_source is not None:
+            row["supply_source"] = supply_source
+        if experiment_phase is not None:
+            row["experiment_phase"] = experiment_phase
 
         # 위 선택 컬럼들이 아직 마이그레이션 안 됐거나(신규 컬럼) 마이그레이션 직후 PostgREST
         # 스키마 캐시가 아직 안 돌았을 수 있음(2026-09-11 PER/PBR 사례로 실측, CLAUDE.md 참고)
@@ -445,14 +456,20 @@ class SupabaseSignalStore:
             return []
 
     # ── KIS 토큰 캐싱 (30분마다 재발급 방지) ──────────────────────
-    def save_access_token(self, token: str, expires_at: datetime):
-        """KIS 액세스 토큰 Supabase에 저장 (실행 간 재사용)"""
+    def save_access_token(self, token: str, expires_at: datetime, env_tag: str | None = "mock"):
+        """KIS 액세스 토큰 Supabase에 저장 (실행 간 재사용)
+
+        env_tag (2026-12-12 추가): "mock"/"real" 접두어를 붙여 저장한다. 2026-12-12 실계좌 전환 전에는
+        모의투자 토큰만 캐시됐고 테이블은 한 행(id=1)뿐이라, 그대로 두면 모의투자 토큰이 살아있는 동안
+        실전 도메인 요청에 그 토큰이 재사용되어 401로 전 종목 조회가 실패한다.
+        """
+        stored = f"{env_tag}:{token}" if env_tag else token
         try:
             logger.info("KIS 토큰 Supabase 저장 시도...")
             self._client.table("stock_kis_token_cache").delete().neq("id", 0).execute()
             result = self._client.table("stock_kis_token_cache").insert({
                 "id": 1,
-                "access_token": token,
+                "access_token": stored,
                 "expires_at": expires_at.isoformat(),
             }).execute()
             if result.data:
@@ -462,8 +479,13 @@ class SupabaseSignalStore:
         except Exception as e:
             logger.error(f"KIS 토큰 저장 실패: {e}")
 
-    def get_access_token(self) -> Tuple[Optional[str], Optional[datetime]]:
-        """KIS 액세스 토큰 조회 (유효 시 재사용)"""
+    def get_access_token(self, env_tag: str | None = None) -> Tuple[Optional[str], Optional[datetime]]:
+        """KIS 액세스 토큰 조회 (유효 시 재사용)
+
+        env_tag가 주어지면 저장된 토큰의 환경 접두어(mock:/real:)와 일치할 때만 돌려준다.
+        접두어가 없는 값은 2026-12-12 이전(모의투자 전용 시절)에 저장된 것이므로
+        env_tag="real" 요청에는 쓰지 않는다(없는 것으로 처리 → 새로 발급).
+        """
         try:
             result = (
                 self._client.table("stock_kis_token_cache")
@@ -471,12 +493,24 @@ class SupabaseSignalStore:
                 .execute()
             )
             if result.data:
-                token = result.data[0]["access_token"]
+                raw_token = result.data[0]["access_token"]
                 expires_raw = result.data[0]["expires_at"]
                 expires_at = datetime.fromisoformat(expires_raw)
                 if expires_at.tzinfo is None:
                     expires_at = expires_at.replace(tzinfo=timezone.utc)
-                logger.info(f"KIS 토큰 Supabase 조회 성공 (만료: {expires_at.isoformat()})")
+                # env 접두어 분리 (JWT에는 ':'가 없으므로 첫 ':' 기준 분리가 안전)
+                stored_env, token = None, raw_token
+                if isinstance(raw_token, str) and ":" in raw_token:
+                    head, _, rest = raw_token.partition(":")
+                    if head in ("mock", "real"):
+                        stored_env, token = head, rest
+                if env_tag and stored_env != env_tag:
+                    logger.info(
+                        f"KIS 토큰 캐시 환경 불일치(저장={stored_env or 'legacy_mock'}, 요청={env_tag}) "
+                        f"→ 신규 발급"
+                    )
+                    return None, None
+                logger.info(f"KIS 토큰 Supabase 조회 성공 (만료: {expires_at.isoformat()}, env={stored_env or 'legacy'})")
                 return token, expires_at
             logger.info("KIS 토큰 Supabase 캐시 없음 → 신규 발급")
         except Exception as e:

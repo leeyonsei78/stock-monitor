@@ -200,9 +200,19 @@ class InvestorAnalyzer:
         # 당일 50% + 히스토리 50% 가중 (미집계 시 당일 성분 중립 처리)
         combined_score = current_score * 0.5 + history_result["score"] * 0.5
 
+        # 데이터 출처 라벨 (2026-12-12 추가) — 같은 "당일 수급"이라도 확정치/장중 가집계/전일 대체가
+        # 섞이면 로그만 봐서는 구분이 안 돼 논문 구간(V1/V2) 검증 때 혼동된다.
+        source = current.get("source", "")
+        if source == "provisional":
+            src_tag = f"(가집계 {current.get('provisional_slot') or '?'})"
+        elif is_stale:
+            src_tag = "(미집계→중립 처리)"
+        else:
+            src_tag = "(확정)"
+
         logger.info(
             f"투자자 심리 점수: {combined_score:.3f} "
-            f"(당일={current_score:.3f}{'(미집계→중립 처리)' if is_stale else ''}, "
+            f"(당일={current_score:.3f}{src_tag}, "
             f"추세={history_result['score']:.3f})"
         )
         return {
@@ -210,6 +220,7 @@ class InvestorAnalyzer:
             "current": current_result,
             "history": history_result,
             "is_stale": is_stale,
+            "source": source,
         }
 
     # ── 시장 전체 수급 분석 (종목 추천용) ───────────────────────

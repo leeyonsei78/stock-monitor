@@ -46,6 +46,24 @@ except Exception as e:
     sys.exit(1)
 
 
+# ── 0. 인증 환경 (실계좌 키 검증, 2026-12-12 추가) ─────────
+# 이 워크플로의 목적이 "새로 넣은 실계좌 Secret이 정상 인증되는가" 확인이라, 토큰 발급 자체를
+# 먼저 검증한다. 토큰 값은 절대 출력하지 않고 길이/만료시각만 남긴다(로그 마스킹과 별개로 방어).
+try:
+    token = api._get_token()
+    add_section(
+        "0) 인증 환경",
+        f"mode={'모의투자' if api._is_mock else '실전(실계좌)'}\n"
+        f"base_url={api._base_url}\n"
+        f"quote_url={api._quote_url}\n"
+        f"가집계 사용={api._provisional_enabled} (창내={api._in_provisional_window()})\n"
+        f"account_no={'설정됨' if api._account_no else '없음'}\n"
+        f"token=발급/캐시 성공 (길이 {len(token)}, 만료 {api._token_expires_at})",
+    )
+except Exception as e:
+    add_section("0) 인증 환경 — 토큰 발급 실패", str(e))
+
+
 # ── 1. 투자자 당일 (FHKST01010900) ─────────────────────────────
 try:
     raw = api._get(
@@ -95,6 +113,47 @@ for label, blng_cls in [("KOSPI (FID_BLNG_CLS_CODE=1)", "1"), ("KOSDAQ (FID_BLNG
         add_section(f"2) volume-rank {label} — 상위 10개", info)
     except Exception as e:
         add_section(f"2) volume-rank {label} 오류", str(e))
+
+
+# ── 3. 장중 가집계 HHPTJ04160200 (2026-12-12 추가) ────────
+# 실계좌 도메인에서만 동작하는 TR. 토요일/장외에는 output2가 비어 있는 게 정상이며,
+# 그 경우에도 예외 없이 "output2 비어 있음"으로 표시되고 기존 동작으로 폴백되어야 한다.
+for t in ["005930", "000660", "035420"]:
+    try:
+        raw = api._get(
+            "/uapi/domestic-stock/v1/quotations/investor-trend-estimate",
+            "HHPTJ04160200",
+            {"MKSC_SHRN_ISCD": t},
+            base=api._quote_url,
+        )
+        rows = raw.get("output2") or []
+        info = f"rt_cd={raw.get('rt_cd')} msg={raw.get('msg1')} output2 행수={len(rows)}\n"
+        for row in rows:
+            info += (
+                f"[{row.get('bsop_hour_gb')}] 외국인(가집계) {row.get('frgn_fake_ntby_qty')} / "
+                f"기관(가집계) {row.get('orgn_fake_ntby_qty')} / 합산 {row.get('sum_fake_ntby_qty')}\n"
+            )
+        parsed = api.get_investor_estimate(t)
+        info += f"파싱결과: {json.dumps(parsed, ensure_ascii=False)}"
+        add_section(f"3) 장중 가집계 HHPTJ04160200 — {t}", info)
+    except Exception as e:
+        add_section(f"3) 장중 가집계 HHPTJ04160200 — {t} 오류", str(e))
+
+
+# ── 4. get_investor_data 최종 결과(가집계 overlay 반영 여부) ─────
+for t in ["005930", "000660"]:
+    try:
+        cur, hist = api.get_investor_data(t, market=MARKET)
+        add_section(
+            f"4) get_investor_data({t}) — source/is_stale",
+            f"source={cur.get('source')} is_stale={cur.get('is_stale')} "
+            f"slot={cur.get('provisional_slot','')}\n"
+            f"foreign={cur.get('foreign')} institution={cur.get('institution')} "
+            f"individual={cur.get('individual')}\n"
+            f"history={len(hist)}일 (최근: {hist[-1] if hist else None})",
+        )
+    except Exception as e:
+        add_section(f"4) get_investor_data({t}) 오류", str(e))
 
 
 # ── 슬랙 전송 (WebClient 직접 사용 — 오류 즉시 출력) ────────────

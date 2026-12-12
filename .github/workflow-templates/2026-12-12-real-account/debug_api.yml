@@ -31,8 +31,6 @@ jobs:
 
       - name: KIS API 원시 응답 진단
         env:
-          # 2026-12-12: 실계좌(실전 도메인) 키로 전환 — 모의투자 도메인에서는 장중 가집계(TR HHPTJ04160200)
-          # 조회가 거부되므로 반드시 'false'. 조회 전용 호출만 사용해 주문은 나가지 않는다.
           KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
           KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
           KIS_ACCOUNT_NO: ${{ secrets.KIS_ACCOUNT_NO }}

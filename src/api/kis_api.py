@@ -552,17 +552,23 @@ class KISApi:
     # ── 투자자 동향 ──────────────────────────────────────────────
     @staticmethod
     def _in_provisional_window(now: Optional[datetime] = None) -> bool:
-        """장중 가집계 조회 시간대인지 (KST 평일 08:30~15:31).
+        """장중 가집계 조회 시간대인지 (KST 평일 **09:40~15:31**).
 
-        가집계 입력시각이 외국인 09:30/11:20/13:20/14:30, 기관 10:00/11:20/13:20/14:30 이라
-        09:00 개장 직후에는 아직 첫 입력분이 없다(빈 응답 → 기존 동작으로 자연 폴백).
-        주말·공휴일에는 응답이 비거나 전일 값만 오므로 호출 자체를 하지 않는다(호출 수 절약).
+        가집계 입력시각이 외국인 09:30/11:20/13:20/14:30, 기관 10:00/11:20/13:20/14:30 이고
+        입력에 ±10분 정도 차이가 날 수 있다(증권사 사정).
+
+        ⚠️ 2026-12-12 실측(토요일 10:18 진단 실행): 휴장일에도 이 TR은 **직전 거래일의
+        입력 5구간을 그대로** 돌려줬다(005930 외국인 가집계 -3,641,000 등). 즉 "오늘 입력이
+        아직 없다"와 "직전 거래일 값이 남아 있다"을 응답만으로 구분할 수 없다. 개장 직후
+        (09:00~09:30)에 호출하면 전일 가집계를 오늘 잠정치로 오인해 is_stale을 풀어버리는
+        더 나쁜 결과가 되므로, 첫 입력시각 +10분 여유를 둔 **09:40**부터만 사용한다.
+        (그 전 스캔은 기존처럼 확정치/전일치 대체 로직으로 동작한다.)
         """
         now = now or datetime.now(ZoneInfo("Asia/Seoul"))
         if now.weekday() >= 5:
             return False
         minutes = now.hour * 60 + now.minute
-        return 8 * 60 + 30 <= minutes <= 15 * 60 + 31
+        return 9 * 60 + 40 <= minutes <= 15 * 60 + 31
 
     def get_investor_estimate(self, ticker: str) -> dict:
         """장중 외국인·기관 추정가집계(잠정치) 1종목 조회 — TR HHPTJ04160200.
@@ -614,8 +620,26 @@ class KISApi:
             "institution": _safe_int(row.get("orgn_fake_ntby_qty")),
             "sum": _safe_int(row.get("sum_fake_ntby_qty")),
             "slot": PROVISIONAL_SLOTS.get(gb, gb),
+            "slot_num": _slot_num(row),
             "rows": len(rows),
         }
+
+    # 가집계 입력시각(외국인 09:30·기관 10:00, 이후 11:20/13:20/14:30) + 입력 지연 ±10분 →
+    # "지금 시각에 존재할 수 있는 가장 늦은 입력구분"을 계산한다. 이보다 늦은 구간이 응답에
+    # 나오면 그 값은 **직전 거래일에 입력된 것**으로 본다(2026-12-12 실측: 휴장일에도 직전
+    # 거래일 5구간이 그대로 반환됨). 슬롯 오차 +1개는 입력 지연 여유로 허용.
+    _PROVISIONAL_SCHEDULE = ((9 * 60 + 40, 1), (10 * 60 + 10, 2), (11 * 60 + 30, 3),
+                             (13 * 60 + 30, 4), (14 * 60 + 40, 5))
+
+    @classmethod
+    def _expected_provisional_slot(cls, now: Optional[datetime] = None) -> int:
+        now = now or datetime.now(ZoneInfo("Asia/Seoul"))
+        minutes = now.hour * 60 + now.minute
+        expected = 0
+        for at, slot in cls._PROVISIONAL_SCHEDULE:
+            if minutes >= at:
+                expected = slot
+        return expected
 
     def get_investor_data(self, ticker: str, market: str = "J") -> tuple[dict, list[dict]]:
         """투자자 당일 + 히스토리를 FHKST01010900 한 번 호출로 반환.
@@ -694,6 +718,14 @@ class KISApi:
         current["source"] = "stale" if current["is_stale"] else ("confirmed" if found else "none")
         if (current["is_stale"] or not found) and self._in_provisional_window():
             est = self.get_investor_estimate(ticker)
+            expected = self._expected_provisional_slot()
+            if est.get("available") and int(est.get("slot_num") or 0) > expected + 1:
+                # 지금 시각에 있을 수 없는 입력구간(예: 09:40인데 14:30) → 직전 거래일 데이터로 판단
+                logger.info(
+                    f"[{ticker}] 가집계 입력구분({est.get('slot')})이 현재 시각에 불가능 "
+                    f"(기대 최대 {expected}) — 직전 거래일 값으로 보고 사용하지 않음"
+                )
+                est = {**est, "available": False}
             if est.get("available"):
                 current.update({
                     "foreign": est["foreign"],

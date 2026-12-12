@@ -128,6 +128,12 @@ for t in ["005930", "000660", "035420"]:
         )
         rows = raw.get("output2") or []
         info = f"rt_cd={raw.get('rt_cd')} msg={raw.get('msg1')} output2 행수={len(rows)}\n"
+        info += f"응답 최상위 키: {sorted(raw.keys())}\n"
+        if raw.get("output1") is not None:
+            info += f"output1: {json.dumps(raw.get('output1'), ensure_ascii=False)[:400]}\n"
+        if rows:
+            # 날짜/기준일 필드가 있는지 확인용 — 필드 구성 그대로 남긴다(2026-12-12 진단)
+            info += f"[row 0 전체] {json.dumps(rows[0], ensure_ascii=False)}\n"
         for row in rows:
             info += (
                 f"[{row.get('bsop_hour_gb')}] 외국인(가집계) {row.get('frgn_fake_ntby_qty')} / "

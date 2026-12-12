@@ -46,12 +46,13 @@ EST_ROWS = [
 ]
 
 
-def make_api(investor_rows, estimate_rows=None, enabled=True, window=True):
+def make_api(investor_rows, estimate_rows=None, enabled=True, window=True, expected_slot=5):
     """KISApi.__init__ 없이 _get만 대체한 객체 (config/네트워크 불필요)."""
     api = object.__new__(KISApi)
     api._quote_url = "https://openapi.koreainvestment.com:9443"
     api._provisional_enabled = enabled
     api._in_provisional_window = lambda now=None: window  # 인스턴스 속성으로 오버라이드
+    api._expected_provisional_slot = lambda now=None: expected_slot
 
     calls = []
 
@@ -132,18 +133,34 @@ class TestProvisionalSupply(unittest.TestCase):
         self.assertEqual(cur["foreign"], 0)
 
     def test_window_calculation(self):
-        self.assertTrue(KISApi._in_provisional_window(datetime(2026, 12, 14, 9, 0, tzinfo=KST)))
+        self.assertTrue(KISApi._in_provisional_window(datetime(2026, 12, 14, 9, 40, tzinfo=KST)))
         self.assertTrue(KISApi._in_provisional_window(datetime(2026, 12, 14, 15, 30, tzinfo=KST)))
+        # 개장 직후(첫 입력 09:30 전후)엔 호출하지 않는다 — 전일 가집계 오인 방지(2026-12-12 실측)
+        self.assertFalse(KISApi._in_provisional_window(datetime(2026, 12, 14, 9, 0, tzinfo=KST)))
         self.assertFalse(KISApi._in_provisional_window(datetime(2026, 12, 14, 8, 0, tzinfo=KST)))
         self.assertFalse(KISApi._in_provisional_window(datetime(2026, 12, 14, 15, 40, tzinfo=KST)))
         # 2026-12-12 은 토요일 — 주말엔 호출하지 않는다
         self.assertFalse(KISApi._in_provisional_window(datetime(2026, 12, 12, 10, 0, tzinfo=KST)))
+
+    def test_expected_slot_by_time(self):
+        self.assertEqual(KISApi._expected_provisional_slot(datetime(2026, 12, 14, 9, 45, tzinfo=KST)), 1)
+        self.assertEqual(KISApi._expected_provisional_slot(datetime(2026, 12, 14, 10, 15, tzinfo=KST)), 2)
+        self.assertEqual(KISApi._expected_provisional_slot(datetime(2026, 12, 14, 14, 50, tzinfo=KST)), 5)
+
+    def test_previous_session_slot_is_rejected(self):
+        # 09:45(기대 1구간)에 4구간(13:20) 값이 오면 직전 거래일 데이터로 보고 쓰지 않는다
+        api, _ = make_api([TODAY_ROW, PREV_ROW], EST_ROWS, expected_slot=1)
+        cur, _ = api.get_investor_data("005930")
+        self.assertEqual(cur["source"], "stale")
+        self.assertTrue(cur["is_stale"])
+        self.assertEqual(cur["foreign"], -12000)   # 전일 확정치 유지
 
     def test_estimate_slot_label_max_row(self):
         api, _ = make_api([TODAY_ROW, PREV_ROW], EST_ROWS)
         est = api.get_investor_estimate("005930")
         self.assertTrue(est["available"])
         self.assertEqual(est["slot"], "13:20")
+        self.assertEqual(est["slot_num"], 4)
         self.assertEqual(est["rows"], 2)
 
 

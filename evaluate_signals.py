@@ -148,6 +148,17 @@ def main():
             store.update_signal_evaluation(row["id"], fields)
             logger.info(f"[{row['ticker']}] {row['signal_type']} 평가 완료 — {fields}")
 
+    # V3 Arm 0 원장(2026-12-19): 일봉 공식 종가로 1d·3d·5d·10d·20d + 15:00 슬롯 1h 평가를 채운다.
+    # best-effort — 실패해도 기존 신호 평가·슬래그 요약에는 영향 없음.
+    try:
+        from src.monitor import arm0_ledger
+
+        n_ledger = arm0_ledger.evaluate_daily(api=api, now=now_kst)
+        if n_ledger:
+            logger.info(f"[arm0_ledger] Arm 0 원장 지평 평가 {n_ledger}건 기록")
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"[arm0_ledger] 원장 지평 평가 실패(무시): {e}")
+
     _send_summary(evaluated_1d, evaluated_3d)
 
 

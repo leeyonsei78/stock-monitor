@@ -81,7 +81,22 @@ def main():
         logger.warning("SUPABASE 환경변수 없음 - 쿨다운 in-memory 사용")
 
     monitor = RealtimeMonitor(store=store)
-    monitor.run_once()
+    result = monitor.run_once()
+
+    # V3 Arm 0 원장(2026-12-19): 스캔 직후 유니버스 50종목 신호를 data/arm0_ledger/ 에 append.
+    # best-effort — 원장 기록이 실패해도 스캔·슬래그 알림 동작에는 영향 없음.
+    try:
+        from src.monitor import arm0_ledger
+
+        now_kst = datetime.now(ZoneInfo("Asia/Seoul"))
+        n = arm0_ledger.record_run(result, now=now_kst)
+        logger.info(
+            f"[arm0_ledger] Arm 0 원장 {n}행 기록 (slot_id={arm0_ledger.slot_info(now_kst)['slot_id']}, "
+            f"slot_status={arm0_ledger.slot_info(now_kst)['slot_status']})"
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"[arm0_ledger] 원장 기록 실패(무시): {e}")
+
     logger.info("스캔 완료")
 
 

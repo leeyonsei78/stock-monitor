@@ -1058,10 +1058,14 @@ class RealtimeMonitor:
             f"스킵 {skipped}개 | 오류 {errors}개 | "
             f"소요 {elapsed_total:.0f}초 ==="
         )
+        # V3 Arm 0 원장(2026-12-19): run_once() 호출부가 종목별 신호를 원장으로 남길 수 있게 반환.
+        # 기존 호출부(루프 모드)는 반환값을 무시하므로 동작 변화 없음.
+        return {"signals": scan_signals, "total": total, "processed": processed,
+                "errors": errors, "skipped": skipped}
 
     def run_once(self):
         """단일 스캔 실행 (GitHub Actions / VM cron 공용)"""
-        self._scan_once()
+        return self._scan_once()
 
     # ── 메인 루프 ────────────────────────────────────────────────
     def run(self):
